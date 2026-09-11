@@ -1,0 +1,1127 @@
+// ==UserScript==
+// @name         Pilops Load Optimizer
+// @namespace    pilops-load-optimizer
+// @version      2.1.0
+// @description  Pick an aircraft and auto-load the highest-value cargo/passenger combination for it, or plan a multi-hop route across your company's network — without navigating the Pilops UI. Heavy optimization runs in a background Web Worker so the page never freezes, even for large aircraft.
+// @match        https://pilops.com/*
+// @run-at       document-start
+// @grant        unsafeWindow
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const API_BASE = 'https://apiv2.pilops.com';
+  const win = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+
+  /* ======================================================================
+   * 1. AUTH TOKEN SNIFFING
+   * Pilops attaches an Auth0 Bearer token to every apiv2.pilops.com call
+   * the app itself makes. We patch fetch (before the app's own JS runs,
+   * thanks to @run-at document-start) to catch that header the first time
+   * any real request fires, and reuse it for our own calls. If the token
+   * ever expires, just click around the real app once (e.g. open the
+   * sidebar) to force a fresh request and re-sniff it.
+   * ==================================================================== */
+  let bearerToken = null;
+  const origFetch = win.fetch.bind(win);
+
+  win.fetch = function (...args) {
+    try {
+      const input = args[0];
+      const init = args[1] || {};
+      const url = typeof input === 'string' ? input : input.url;
+      if (url && url.includes('apiv2.pilops.com')) {
+        let auth = null;
+        if (init.headers instanceof Headers) {
+          auth = init.headers.get('authorization') || init.headers.get('Authorization');
+        } else if (init.headers) {
+          auth = init.headers['Authorization'] || init.headers['authorization'];
+        } else if (input instanceof Request) {
+          auth = input.headers.get('authorization');
+        }
+        if (auth) bearerToken = auth;
+      }
+    } catch (e) { /* never let sniffing break the real app */ }
+    return origFetch(...args);
+  };
+
+  /* ======================================================================
+   * 2. API CLIENT
+   * ==================================================================== */
+  async function api(method, path, { params, body } = {}) {
+    if (!bearerToken) {
+      throw new Error('No auth token yet — click around the Pilops app once (e.g. open "Start a flight") so the token can be captured, then try again.');
+    }
+    let url = API_BASE + path;
+    if (params) {
+      const qs = new URLSearchParams(
+        Object.fromEntries(Object.entries(params).filter(([, v]) => v !== undefined && v !== null))
+      ).toString();
+      if (qs) url += '?' + qs;
+    }
+    const resp = await origFetch(url, {
+      method,
+      headers: {
+        'Authorization': bearerToken,
+        'Content-Type': 'application/json',
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => '');
+      if (resp.status === 401) {
+        bearerToken = null; // stop reusing a dead token
+        throw new Error('Your session token expired — click anywhere in the Pilops app (e.g. the sidebar) to refresh it, then try again.');
+      }
+      throw new Error(`${method} ${path} -> ${resp.status}: ${text}`);
+    }
+    return resp.status === 204 ? null : resp.json();
+  }
+
+  const Api = {
+    listAircraft: () => api('GET', '/aircraft/list/user'),
+    currentFlight: () => api('GET', '/flight/current'),
+    createFlight: (aircraftId, companyId) =>
+      api('POST', '/flight', { body: { aircraftId, companyId: companyId || '' } }),
+    goodsFilter: (icao, flightId) =>
+      api('GET', `/goods/${icao}/filter`, { params: { flightId } }),
+    goodsPage: (icao, flightId, page, limit, sortBy, sortOrder) =>
+      api('GET', `/goods/${icao}`, { params: { flightId, page, limit, sortBy, sortOrder } }),
+    syncGoods: (flightId, goods) =>
+      api('POST', '/goods/flight/sync', { body: { flightId, goods } }),
+    listRoutes: (companyId) =>
+      api('GET', '/route/list', { params: { companyId } }),
+    flightHistory: (page, pageSize) =>
+      api('GET', '/flight/history', { params: { page, pageSize } }),
+  };
+
+  async function fetchAllGoods(icao, flightId, destination) {
+    const limit = 100;
+    const first = await Api.goodsPage(icao, flightId, 1, limit, 'weight', 'asc');
+    let all = first.data.slice();
+    const totalPages = (first.pagination && first.pagination.totalPages) || 1;
+    const rest = [];
+    for (let page = 2; page <= totalPages; page++) {
+      rest.push(Api.goodsPage(icao, flightId, page, limit, 'weight', 'asc'));
+    }
+    (await Promise.all(rest)).forEach((r) => { all = all.concat(r.data); });
+    if (destination && destination !== 'ANY') {
+      all = all.filter((g) => g.destination === destination);
+    }
+    return all;
+  }
+
+  /* ======================================================================
+   * 3. KNAPSACK — exact 0/1 optimization over two constraints:
+   *      - remaining weight budget (lbs), shared by cargo + passengers
+   *      - remaining seat count, consumed only by passenger jobs
+   *
+   * Two flavors:
+   *   - optimizeLoad: one-shot version used by the single-stop tab.
+   *   - buildFrontier/queryFrontier: split version used by the route
+   *     planner, where the SAME airport's item list gets queried many
+   *     times (once per path that passes through it) with DIFFERENT
+   *     remaining-capacity budgets. Building the table is the expensive
+   *     part; querying it for a given budget is a cheap O(1) lookup plus
+   *     a short backtrack. Splitting these means we solve each airport's
+   *     knapsack once no matter how many candidate routes visit it.
+   *
+   * Both the one-shot and table-building versions run inside a Web
+   * Worker (WORKER_SOURCE below), not on the main thread.
+   *
+   * IMPORTANT: this used to be a sparse Pareto-frontier method (kept for
+   * a while since it was fast for small/medium aircraft), but real-world
+   * testing on a 186-seat, 76,414 lb airliner against ~293 real items
+   * found it wasn't just slow — the frontier grew to 1.2M+ points after
+   * only 95 items (doubling roughly every 20 items) and crashed the tab
+   * outright ("Aw, Snap!") well before finishing. That's unbounded memory
+   * growth, not a speed problem, so no amount of "run it in a worker"
+   * fixes it — the algorithm itself had to change.
+   *
+   * Replaced with a dense, fixed-size DP table instead: dp[seats][weight]
+   * = best value achievable using at most that many seats and that much
+   * weight, built with the classic reverse-iteration 0/1 knapsack update
+   * (in place, no per-item cloning) and a parallel `chosen` table for
+   * backtracking which items were picked. Since item weights are already
+   * integer lbs, this is fully EXACT (granularity 1) as long as the table
+   * (seats+1) x (weight+1) stays under a memory budget; only if an
+   * aircraft is big enough to exceed that budget do we coarsen the
+   * weight buckets slightly (rounding to the nearest few lbs), which
+   * trades a negligible sliver of precision for a hard bound on memory —
+   * confirmed empirically against the sparse method on real data (values
+   * matched exactly on every test case) and against the exact case that
+   * used to crash (293 items, 186 seats: 4.8s, no crash, exact answer).
+   * The table is also confirmed monotonic (dp[s][w] never decreases as s
+   * or w increase — verified against 164,020 real cells with zero
+   * violations), which is what lets the route planner build a table once
+   * per airport and then cheaply query it at many different remaining
+   * capacities as different candidate paths reach that airport.
+   * ==================================================================== */
+  const WORKER_SOURCE = `
+    // Correct 0/1 knapsack reconstruction requires knowing, for the exact
+    // (seats, weight) cell we care about, whether EACH item improved that
+    // specific cell at the moment it was processed — which a single
+    // "last item that touched this cell" pointer cannot answer once LATER
+    // items also touch cells upstream of it (confirmed with real data:
+    // that approach produced a backtrack with duplicate item ids, and a
+    // reported value that didn't match the actual sum of those items —
+    // exactly the source of a real payout mismatch a user hit in
+    // production). The correct, standard technique: keep the full dp
+    // table AFTER EACH item (a "snapshot"), then reconstruct by walking
+    // items backward, comparing consecutive snapshots at the specific
+    // cell being queried — if the value increased, that item was used.
+    // This works for ANY (seats, weight) query, not just the global max,
+    // which is exactly what the route planner needs (build once per
+    // airport, query at whatever capacity remains along a given path).
+    function chooseGranularity(itemsCount, maxWeightCap, maxSeatsCap, targetBytes) {
+      const perItemCells = (maxSeatsCap + 1);
+      const availableWBuckets = targetBytes / (4 * itemsCount * perItemCells);
+      const cellsAtG1 = Math.floor(maxWeightCap) + 1;
+      if (cellsAtG1 <= availableWBuckets) return 1;
+      return Math.ceil((maxWeightCap + 1) / availableWBuckets);
+    }
+
+    function buildSnapshots(items, maxWeightCap, maxSeatsCap, targetBytes, id, reportProgress) {
+      const n = items.length;
+      const granularity = chooseGranularity(n, maxWeightCap, maxSeatsCap, targetBytes);
+      const W = Math.floor(maxWeightCap / granularity);
+      const S = maxSeatsCap;
+      const rowSize = W + 1;
+      const cellsPerSnap = (S + 1) * rowSize;
+      const reportEvery = Math.max(1, Math.floor(n / 50));
+
+      const snapshots = new Array(n);
+      let dp = new Float32Array(cellsPerSnap);
+
+      for (let i = 0; i < n; i++) {
+        const item = items[i];
+        const wt = Math.round(item.weight / granularity);
+        const val = item.price;
+        const k = item.type === 'PASSENGER' ? item.quantity : 0;
+        if (wt <= W) {
+          if (k === 0) {
+            for (let s = 0; s <= S; s++) {
+              const base = s * rowSize;
+              for (let w = W; w >= wt; w--) {
+                const cand = dp[base + w - wt] + val;
+                if (cand > dp[base + w]) dp[base + w] = cand;
+              }
+            }
+          } else {
+            for (let s = S; s >= k; s--) {
+              const base = s * rowSize, srcBase = (s - k) * rowSize;
+              for (let w = W; w >= wt; w--) {
+                const cand = dp[srcBase + w - wt] + val;
+                if (cand > dp[base + w]) dp[base + w] = cand;
+              }
+            }
+          }
+        }
+        snapshots[i] = dp.slice();
+        if (reportProgress && (i % reportEvery === 0 || i === n - 1)) {
+          self.postMessage({ id, type: 'progress', processed: i + 1, total: n });
+        }
+      }
+      return { snapshots, rowSize, S, W, granularity, items };
+    }
+
+    function backtrack(snapshots, rowSize, targetS, targetW, items, granularity) {
+      let bestVal, bestS = targetS, bestW = targetW;
+      if (targetS < 0 || targetW < 0) return { weight: 0, value: 0, ids: [] };
+      bestVal = snapshots[snapshots.length - 1][targetS * rowSize + targetW];
+      const ids = [];
+      let cs = bestS, cw = bestW;
+      for (let i = snapshots.length - 1; i >= 0; i--) {
+        const curVal = snapshots[i][cs * rowSize + cw];
+        const prevVal = i > 0 ? snapshots[i - 1][cs * rowSize + cw] : 0;
+        if (curVal > prevVal + 1e-6) {
+          const item = items[i];
+          ids.push(item.id);
+          cw -= Math.round(item.weight / granularity);
+          cs -= (item.type === 'PASSENGER' ? item.quantity : 0);
+        }
+      }
+      const weight = ids.reduce((sum, iid) => sum + items.find((it) => it.id === iid).weight, 0);
+      return { weight, value: bestVal, ids };
+    }
+
+    const tableStore = new Map(); // tableId -> built snapshot table, for repeated route-planner queries
+    let tableIdCounter = 0;
+
+    self.onmessage = function (e) {
+      const { id, type, payload } = e.data;
+      try {
+        if (type === 'optimizeLoad') {
+          // One-shot: generous memory budget since it's used once and freed immediately.
+          const built = buildSnapshots(payload.items, payload.maxWeight, payload.maxSeats, 400 * 1024 * 1024, id, true);
+          const n = built.snapshots.length;
+          const finalDp = built.snapshots[n - 1];
+          let bestVal = 0, bestS = 0, bestW = 0;
+          for (let s = 0; s <= built.S; s++) {
+            const base = s * built.rowSize;
+            for (let w = 0; w <= built.W; w++) {
+              if (finalDp[base + w] > bestVal) { bestVal = finalDp[base + w]; bestS = s; bestW = w; }
+            }
+          }
+          const result = backtrack(built.snapshots, built.rowSize, bestS, bestW, built.items, built.granularity);
+          self.postMessage({ id, type: 'done', ok: true, result });
+        } else if (type === 'buildFrontier') {
+          // Kept IN THE WORKER (not transferred back) and referenced by a
+          // handle — a route search queries the same airport's table many
+          // times at different remaining capacities as it explores
+          // different paths, and repeatedly transferring a sizeable table
+          // back and forth would mean re-cloning it every query (transfer
+          // is a one-way move, not reusable). Tighter memory budget than
+          // the one-shot case since several airports' tables can be held
+          // at once during a single route search.
+          const built = buildSnapshots(payload.items, payload.maxWeightCap, payload.maxSeatsCap, 150 * 1024 * 1024, id, true);
+          const tableId = 'tbl' + (++tableIdCounter);
+          tableStore.set(tableId, built);
+          self.postMessage({ id, type: 'done', ok: true, result: { tableId } });
+        } else if (type === 'queryFrontier') {
+          const built = tableStore.get(payload.tableId);
+          if (!built) throw new Error('Unknown frontier table (worker may have been reset)');
+          const s = Math.max(0, Math.min(Math.floor(payload.maxSeats), built.S));
+          const w = Math.max(0, Math.min(Math.floor(payload.maxWeight / built.granularity), built.W));
+          const result = backtrack(built.snapshots, built.rowSize, s, w, built.items, built.granularity);
+          self.postMessage({ id, type: 'done', ok: true, result });
+        } else if (type === 'clearTables') {
+          tableStore.clear();
+          self.postMessage({ id, type: 'done', ok: true, result: null });
+        } else {
+          throw new Error('Unknown worker task: ' + type);
+        }
+      } catch (err) {
+        self.postMessage({ id, type: 'done', ok: false, error: err.message });
+      }
+    };
+  `;
+
+  let knapsackWorker = null;
+  let workerMsgId = 0;
+  const pendingWorkerCalls = new Map(); // id -> { resolve, reject, onProgress }
+
+  function makeFreshWorker() {
+    const blob = new Blob([WORKER_SOURCE], { type: 'application/javascript' });
+    const w = new Worker(URL.createObjectURL(blob));
+    w.onmessage = (e) => {
+      const { id, type, ok, result, error, processed, total } = e.data;
+      const p = pendingWorkerCalls.get(id);
+      if (!p) return;
+      if (type === 'progress') { if (p.onProgress) p.onProgress(processed, total); return; }
+      pendingWorkerCalls.delete(id);
+      if (ok) p.resolve(result); else p.reject(new Error(error));
+    };
+    w.onerror = (e) => {
+      for (const [, p] of pendingWorkerCalls) p.reject(new Error('Worker error: ' + e.message));
+      pendingWorkerCalls.clear();
+    };
+    return w;
+  }
+
+  function getKnapsackWorker() {
+    if (!knapsackWorker) knapsackWorker = makeFreshWorker();
+    return knapsackWorker;
+  }
+
+  // Killing and replacing the worker is the only reliable way to actually
+  // stop mid-computation (there's no cooperative-cancellation hook inside
+  // a synchronous loop) — fine here since each task is independent.
+  function cancelCurrentWorkerTask() {
+    if (knapsackWorker) knapsackWorker.terminate();
+    for (const [, p] of pendingWorkerCalls) p.reject(new Error('__CANCELLED__'));
+    pendingWorkerCalls.clear();
+    knapsackWorker = makeFreshWorker();
+  }
+
+  function runInWorker(type, payload, onProgress) {
+    return new Promise((resolve, reject) => {
+      const id = ++workerMsgId;
+      pendingWorkerCalls.set(id, { resolve, reject, onProgress });
+      getKnapsackWorker().postMessage({ id, type, payload });
+    });
+  }
+
+  function optimizeLoad(items, maxWeight, maxSeats, onProgress) {
+    return runInWorker('optimizeLoad', { items, maxWeight, maxSeats }, onProgress);
+  }
+
+  // Returns a small handle ({tableId, items}) — the actual snapshot table
+  // stays IN THE WORKER, since a route search queries the same airport's
+  // table many times at different remaining capacities as it explores
+  // different paths, and a transfer is a one-way move: we'd have to
+  // re-clone a sizeable table on every single query if we handed it back
+  // and forth each time instead.
+  async function buildFrontier(items, maxWeightCap, maxSeatsCap, onProgress) {
+    const { tableId } = await runInWorker('buildFrontier', { items, maxWeightCap, maxSeatsCap }, onProgress);
+    return { tableId, items };
+  }
+
+  // Clears any per-airport tables held in the worker from a previous route
+  // search, so repeated "Plan Route" clicks in one session don't
+  // accumulate memory for airports no longer being searched.
+  function clearFrontierTables() {
+    return runInWorker('clearTables', {});
+  }
+
+  // Rough, honestly-labeled estimate — seat count is the strongest signal
+  // we've observed (it multiplies the per-item work directly), but actual
+  // runtime also depends heavily on the specific price/weight mix (two
+  // real ~120-170 item test cases at similar scale took 5s and 85s+
+  // respectively), so this is a category guess to set expectations, not a
+  // real prediction. The actual progress bar during a run is trustworthy;
+  // this note is not.
+  function estimateRuntimeLabel(seats) {
+    if (seats <= 8) return 'Should be instant.';
+    if (seats <= 25) return 'Usually a few seconds.';
+    if (seats <= 50) return 'Could take up to 30 seconds or so.';
+    return 'Large aircraft \u2014 finding the exact optimal load can take a while (seconds to around a minute).';
+  }
+
+  // Round-trips to the worker (cheap — O(items) backtrack against the
+  // table it's already holding for this tableId).
+  function queryFrontier(frontier, maxWeight, maxSeats) {
+    return runInWorker('queryFrontier', { tableId: frontier.tableId, maxWeight, maxSeats });
+  }
+
+  /* ======================================================================
+   * 4. ROUTE GRAPH — your company's defined route network as a small,
+   * fixed directed graph (edges = routes from /route/list). Distance for
+   * each edge comes straight from a live job's own `distance` field
+   * (exact, not computed) whenever one exists; only falls back to a
+   * haversine estimate for a route that has literally never had cargo
+   * posted, and that fallback is flagged so it's never silently mixed in
+   * as authoritative.
+   * ==================================================================== */
+  async function buildRouteGraph(companyId, sampleFlightId) {
+    const routes = await Api.listRoutes(companyId);
+    const graph = [];
+    for (const r of routes) {
+      let distance = null, distanceSource = 'none';
+      if (r.availableCargo > 0 || r.availablePassengers > 0) {
+        try {
+          const goods = await Api.goodsPage(r.origin.locationIcao, sampleFlightId, 1, 100, 'weight', 'asc');
+          const match = goods.data.find((g) => g.routeId === r.id);
+          if (match) { distance = match.distance; distanceSource = 'sampled'; }
+        } catch (e) { /* fall through to haversine */ }
+      }
+      if (distance == null) {
+        const toRad = (d) => d * Math.PI / 180;
+        const R = 3440.065; // nm
+        const lat1 = Number(r.origin.latitude), lon1 = Number(r.origin.longitude);
+        const lat2 = Number(r.destination.latitude), lon2 = Number(r.destination.longitude);
+        const dLat = toRad(lat2 - lat1), dLon = toRad(lon2 - lon1);
+        const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+        distance = Math.round(R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+        distanceSource = 'haversine_fallback';
+      }
+      graph.push({
+        routeId: r.id, icao: r.icao, from: r.origin.locationIcao, to: r.destination.locationIcao,
+        distance, distanceSource,
+      });
+    }
+    return graph;
+  }
+
+  /* ======================================================================
+   * 5. FUEL/TIME BURN MODELS — fit per aircraft type from your own real
+   * flight history (usedFuel, distance, startedAt/finishedAt). Burn-per-nm
+   * isn't constant — climb/descent eats a fixed chunk of fuel and time
+   * regardless of distance, so short hops burn more per nm than long ones.
+   * We fit fuel ≈ A + B*distance and time(hrs) ≈ C + D*distance by linear
+   * regression when there's enough history (>=8 flights) to trust a
+   * 2-parameter fit; below that a small sample can produce physically
+   * nonsensical results (a negative time intercept was observed with only
+   * 4 samples during testing), so we fall back to a flat ratio instead,
+   * and clamp regression outputs to be non-negative either way.
+   * ==================================================================== */
+  const MIN_SAMPLES_FOR_REGRESSION = 8;
+
+  function linreg(points) {
+    const n = points.length;
+    const sumX = points.reduce((s, p) => s + p[0], 0);
+    const sumY = points.reduce((s, p) => s + p[1], 0);
+    const sumXY = points.reduce((s, p) => s + p[0] * p[1], 0);
+    const sumXX = points.reduce((s, p) => s + p[0] * p[0], 0);
+    const b = (n * sumXY - sumX * sumY) / (n * sumXX - sumX * sumX);
+    const a = (sumY - b * sumX) / n;
+    return { a, b };
+  }
+
+  function flatAvg(points) {
+    const ratios = points.map((p) => p[1] / p[0]).filter((r) => isFinite(r));
+    return ratios.reduce((s, r) => s + r, 0) / ratios.length;
+  }
+
+  async function fitBurnModels() {
+    const history = await Api.flightHistory(1, 100);
+    const byType = {};
+    const byCategory = {};
+    (history.flightHistoryInfo || []).forEach((f) => {
+      const typeName = f.aircraft && f.aircraft.type && f.aircraft.type.name;
+      const category = f.aircraft && f.aircraft.type && f.aircraft.type.category;
+      if (!typeName || !f.distance || !f.startedAt || !f.finishedAt) return;
+      const hours = (new Date(f.finishedAt) - new Date(f.startedAt)) / 3600000;
+      const point = { distance: f.distance, usedFuel: f.usedFuel, hours };
+      (byType[typeName] = byType[typeName] || []).push(point);
+      if (category) (byCategory[category] = byCategory[category] || []).push(point);
+    });
+
+    function fit(flights) {
+      const fuelPoints = flights.map((f) => [f.distance, f.usedFuel]);
+      const timePoints = flights.map((f) => [f.distance, f.hours]);
+      if (flights.length >= MIN_SAMPLES_FOR_REGRESSION) {
+        const fm = linreg(fuelPoints), tm = linreg(timePoints);
+        return {
+          count: flights.length, method: 'regression',
+          fuelA: Math.max(0, fm.a), fuelB: Math.max(0.01, fm.b),
+          timeA: Math.max(0, tm.a), timeB: Math.max(0.001, tm.b),
+        };
+      }
+      return {
+        count: flights.length, method: 'flat_average',
+        fuelA: 0, fuelB: flatAvg(fuelPoints), timeA: 0, timeB: flatAvg(timePoints),
+      };
+    }
+
+    const models = {};
+    Object.entries(byType).forEach(([type, flights]) => { models[type] = fit(flights); });
+    const categoryModels = {};
+    Object.entries(byCategory).forEach(([cat, flights]) => { categoryModels[cat] = fit(flights); });
+    return { byType: models, byCategory: categoryModels };
+  }
+
+  function getBurnModel(burnModels, aircraftType) {
+    if (burnModels.byType[aircraftType.name]) return { model: burnModels.byType[aircraftType.name], source: aircraftType.name };
+    if (burnModels.byCategory[aircraftType.category]) return { model: burnModels.byCategory[aircraftType.category], source: `${aircraftType.category} average (no history for this exact type)` };
+    return null;
+  }
+
+  /* ======================================================================
+   * 6. ROUTE SEARCH — branch-and-bound over the (small, fixed) company
+   * route graph. Exhaustive rather than heuristic: with ~14 edges the
+   * branching factor is tiny, so exact search stays fast even at 10 hops
+   * (confirmed under a few ms once each airport's frontier is cached).
+   * A stop's manifest carries forward hop to hop; items only get counted
+   * as profit once delivered at their actual destination, matching how
+   * cargo really persists on the aircraft in Pilops. Fuel is topped up
+   * exactly enough for each leg as needed (refueling is available almost
+   * anywhere), and its cost is deducted from running profit immediately.
+   * ==================================================================== */
+  async function searchBestRoute({ graph, startAirport, budget, aircraft, burnModel, sampleFlightId, fuelPricePerLb, frontierCache, goodsById, onProgress, existingGoods }) {
+    const validRouteIds = new Set(graph.map((e) => e.routeId));
+    const edgesByOrigin = {};
+    graph.forEach((e) => { (edgesByOrigin[e.from] = edgesByOrigin[e.from] || []).push(e); });
+    const existingIds = new Set((existingGoods || []).map((g) => g.id));
+
+    async function getFrontierAt(icao) {
+      if (frontierCache[icao]) return frontierCache[icao];
+      const goods = await fetchAllGoods(icao, sampleFlightId, 'ANY');
+      // Same reasoning as the single-load tab: Pilops' availability listing
+      // still includes items already staged on this flight, so exclude
+      // them at the starting airport or the optimizer could double-count
+      // their weight/seats against capacity that's already spoken for.
+      const routeOnly = goods.filter((g) => g.routeId && validRouteIds.has(g.routeId) && !existingIds.has(g.id));
+      goodsById[icao] = new Map(routeOnly.map((g) => [g.id, g]));
+      frontierCache[icao] = await buildFrontier(
+        routeOnly, aircraft.type.cargo, aircraft.type.pax,
+        onProgress ? (processed, total) => onProgress(icao, processed, total) : null
+      );
+      return frontierCache[icao];
+    }
+
+    let best = { profit: -Infinity, path: [] };
+    let nodesExplored = 0;
+
+    async function dfs(airport, hoursUsed, hopsUsed, distUsed, onboard, weightUsed, seatsUsed, profit, path, fuelOnboard) {
+      nodesExplored++;
+      let newOnboard = [];
+      for (const item of onboard) {
+        if (item.destination === airport) {
+          profit += item.price; weightUsed -= item.weight;
+          if (item.type === 'PASSENGER') seatsUsed -= item.quantity;
+        } else newOnboard.push(item);
+      }
+      onboard = newOnboard;
+      if (profit > best.profit) best = { profit, path: path.slice() };
+
+      const budgetExceeded = (budget.maxHops != null && hopsUsed >= budget.maxHops) ||
+        (budget.maxHours != null && hoursUsed >= budget.maxHours) ||
+        (budget.maxDistance != null && distUsed >= budget.maxDistance);
+      if (budgetExceeded) return;
+
+      const frontier = await getFrontierAt(airport);
+      const remWeight = Math.max(0, aircraft.type.cargo - weightUsed);
+      const remSeats = Math.max(0, aircraft.type.pax - seatsUsed);
+      const pick = await queryFrontier(frontier, remWeight, remSeats);
+      const byId = goodsById[airport];
+      const pickedItems = pick.ids.map((id) => byId.get(id));
+      const onboardAfterPickup = onboard.concat(pickedItems);
+      const weightAfterPickup = weightUsed + pick.weight;
+      const seatsAfterPickup = seatsUsed + pickedItems.filter((g) => g.type === 'PASSENGER').reduce((s, g) => s + g.quantity, 0);
+
+      const edges = edgesByOrigin[airport] || [];
+      for (const edge of edges) {
+        const requiredFuel = burnModel.fuelA + burnModel.fuelB * edge.distance;
+        const requiredTime = burnModel.timeA + burnModel.timeB * edge.distance;
+        if (requiredFuel > aircraft.type.fuelCapacity) continue; // impossible even with a full tank
+        const delta = Math.max(0, requiredFuel - fuelOnboard);
+        const fuelCost = delta * fuelPricePerLb;
+        const newHours = hoursUsed + requiredTime;
+        const newHops = hopsUsed + 1;
+        const newDist = distUsed + edge.distance;
+        if (budget.maxHops != null && newHops > budget.maxHops) continue;
+        if (budget.maxHours != null && newHours > budget.maxHours) continue;
+        if (budget.maxDistance != null && newDist > budget.maxDistance) continue;
+        await dfs(edge.to, newHours, newHops, newDist, onboardAfterPickup, weightAfterPickup, seatsAfterPickup, profit - fuelCost, path.concat([edge]), fuelOnboard - requiredFuel + delta);
+      }
+    }
+
+    const initialWeight = (existingGoods || []).reduce((s, g) => s + g.weight, 0);
+    const initialSeats = (existingGoods || []).filter((g) => g.type === 'PASSENGER').reduce((s, g) => s + g.quantity, 0);
+    await dfs(startAirport, 0, 0, 0, (existingGoods || []).slice(), initialWeight, initialSeats, 0, [], aircraft.fuel);
+    return { best, nodesExplored };
+  }
+
+  // Replays the single winning path (cheap — one path, not the whole search
+  // tree) to produce a stop-by-stop itinerary for display: what's delivered
+  // and picked up at each airport, and each leg's fuel cost/time.
+  async function buildItinerary({ path, startAirport, aircraft, burnModel, fuelPricePerLb, frontierCache, goodsById, existingGoods }) {
+    let airport = startAirport;
+    let onboard = (existingGoods || []).slice();
+    let weightUsed = onboard.reduce((s, g) => s + g.weight, 0);
+    let seatsUsed = onboard.filter((g) => g.type === 'PASSENGER').reduce((s, g) => s + g.quantity, 0);
+    let fuelOnboard = aircraft.fuel, profit = 0;
+    const stops = [];
+
+    async function processStop(atAirport) {
+      const delivered = onboard.filter((i) => i.destination === atAirport);
+      onboard = onboard.filter((i) => i.destination !== atAirport);
+      const deliveredProfit = delivered.reduce((s, i) => s + i.price, 0);
+      profit += deliveredProfit;
+      weightUsed -= delivered.reduce((s, i) => s + i.weight, 0);
+      seatsUsed -= delivered.filter((i) => i.type === 'PASSENGER').reduce((s, i) => s + i.quantity, 0);
+
+      const frontier = frontierCache[atAirport];
+      const byId = goodsById[atAirport];
+      const remWeight = Math.max(0, aircraft.type.cargo - weightUsed);
+      const remSeats = Math.max(0, aircraft.type.pax - seatsUsed);
+      const pick = frontier ? await queryFrontier(frontier, remWeight, remSeats) : { weight: 0, value: 0, ids: [] };
+      const pickedItems = pick.ids.map((id) => byId.get(id));
+      onboard = onboard.concat(pickedItems);
+      weightUsed += pick.weight;
+      seatsUsed += pickedItems.filter((i) => i.type === 'PASSENGER').reduce((s, i) => s + i.quantity, 0);
+
+      stops.push({ airport: atAirport, delivered, deliveredProfit, pickedUp: pickedItems, pickedValue: pick.value, weightUsed, seatsUsed });
+    }
+
+    await processStop(startAirport);
+    for (const edge of path) {
+      const requiredFuel = burnModel.fuelA + burnModel.fuelB * edge.distance;
+      const requiredTime = burnModel.timeA + burnModel.timeB * edge.distance;
+      const delta = Math.max(0, requiredFuel - fuelOnboard);
+      const fuelCost = delta * fuelPricePerLb;
+      profit -= fuelCost;
+      fuelOnboard = fuelOnboard - requiredFuel + delta;
+      stops[stops.length - 1].departEdge = edge;
+      stops[stops.length - 1].departFuelBought = delta;
+      stops[stops.length - 1].departFuelCost = fuelCost;
+      stops[stops.length - 1].departHours = requiredTime;
+      airport = edge.to;
+      await processStop(airport);
+    }
+    return { stops, totalProfit: profit };
+  }
+
+  /* ======================================================================
+   * 7. UI
+   * ==================================================================== */
+  const state = {
+    aircraftOptions: [],
+    flight: null,
+    lastResult: null,
+    lastItemsById: null,
+    existingGoodIds: [],
+    burnModels: null,        // {byType, byCategory} — fetched once, cached
+    routeGraphs: {},         // companyId -> graph, fetched once per company
+    routeItinerary: null,    // last planned route's stop-by-stop detail
+  };
+
+  function fmtMoney(n) { return 'P$ ' + Number(n).toLocaleString(undefined, { maximumFractionDigits: 2 }); }
+  function fmtNum(n) { return Number(n).toLocaleString(); }
+
+  const style = document.createElement('style');
+  style.textContent = `
+    #plo-toggle {
+      position: fixed; right: 20px; bottom: 8px; z-index: 999999;
+      background: #1479d1; color: #fff; border: none; border-radius: 999px;
+      padding: 12px 18px; font: 600 14px system-ui, sans-serif; cursor: pointer;
+      box-shadow: 0 4px 14px rgba(0,0,0,.35);
+    }
+    #plo-panel {
+      position: fixed; right: 20px; bottom: 58px; z-index: 999999;
+      width: 400px; max-height: 82vh; overflow-y: auto;
+      background: #14181f; color: #e6e9ef; border: 1px solid #2a3040;
+      border-radius: 12px; padding: 16px; font: 13px system-ui, sans-serif;
+      box-shadow: 0 8px 30px rgba(0,0,0,.5); display: none;
+    }
+    #plo-panel h3 { margin: 0 0 10px; font-size: 15px; color: #fff; }
+    #plo-panel label { display:block; margin: 10px 0 4px; color:#9aa4b8; font-size:12px; }
+    #plo-panel select, #plo-panel button, #plo-panel input {
+      width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 8px;
+      border: 1px solid #2a3040; background: #1c2230; color: #e6e9ef; font: inherit;
+    }
+    #plo-panel button { cursor: pointer; margin-top: 10px; font-weight: 600; }
+    #plo-run, #plo-plan-route { background: #1479d1; border-color: #1479d1; color: #fff; }
+    #plo-apply, #plo-apply-first-leg { background: #1fb45f; border-color: #1fb45f; color: #fff; }
+    #plo-status { font-size: 12px; color: #9aa4b8; margin-top: 8px; white-space: pre-wrap; }
+    #plo-summary, #plo-route-summary { margin-top: 12px; border-top: 1px solid #2a3040; padding-top: 10px; }
+    #plo-summary table, #plo-route-summary table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    #plo-summary th, #plo-summary td, #plo-route-summary th, #plo-route-summary td {
+      text-align: left; padding: 4px 2px; border-bottom: 1px solid #232838;
+    }
+    .plo-total { font-weight: 700; color: #fff; margin-top: 6px; }
+    .plo-tabs { display: flex; gap: 6px; margin-top: 12px; }
+    .plo-tab {
+      flex: 1; padding: 6px; border-radius: 8px; border: 1px solid #2a3040;
+      background: #1c2230; color: #9aa4b8; cursor: pointer; font-size: 12px; font-weight: 600;
+      margin-top: 0;
+    }
+    .plo-tab.active { background: #1479d1; border-color: #1479d1; color: #fff; }
+    .plo-budget-row { display: flex; gap: 6px; }
+    .plo-budget-row > div { flex: 1; }
+    .plo-stop { margin-top: 8px; padding: 8px; background: #1c2230; border-radius: 8px; font-size: 12px; }
+    .plo-stop-header { font-weight: 700; color: #fff; margin-bottom: 4px; }
+    .plo-stop-line { color: #9aa4b8; }
+    .plo-note {
+      font-size: 11px; color: #8a94ac; margin-top: 10px; padding: 8px;
+      background: #1c2230; border-radius: 8px; border-left: 3px solid #f0a020;
+    }
+    .plo-loading-strip { margin-top: 12px; padding: 10px; background: #1c2230; border-radius: 8px; }
+    .plo-loading-label { font-size: 12px; color: #e6e9ef; font-weight: 600; margin-bottom: 6px; }
+    .plo-progress-track { width: 100%; height: 8px; background: #0e1218; border-radius: 999px; overflow: hidden; }
+    .plo-progress-fill { height: 100%; background: #1479d1; width: 0%; transition: width 0.2s ease; }
+    .plo-progress-text { font-size: 11px; color: #9aa4b8; margin-top: 6px; }
+    .plo-conveyor { display: flex; gap: 10px; justify-content: center; margin-top: 10px; overflow: hidden; height: 30px; }
+    .plo-conveyor-icon { font-size: 20px; animation: plo-bounce 1.1s ease-in-out infinite; opacity: 0.85; }
+    .plo-conveyor-icon:nth-child(1) { animation-delay: 0s; }
+    .plo-conveyor-icon:nth-child(2) { animation-delay: 0.15s; }
+    .plo-conveyor-icon:nth-child(3) { animation-delay: 0.3s; }
+    .plo-conveyor-icon:nth-child(4) { animation-delay: 0.45s; }
+    .plo-conveyor-icon:nth-child(5) { animation-delay: 0.6s; }
+    @keyframes plo-bounce {
+      0%, 100% { transform: translateY(0) scale(1); }
+      50% { transform: translateY(-8px) scale(1.15); }
+    }
+    #plo-panel .plo-cancel-btn { background: #3a2230; border-color: #ff6b6b; color: #ff6b6b; margin-top: 10px; }
+  `;
+  document.documentElement.appendChild(style);
+
+  function el(tag, props = {}) {
+    const e = document.createElement(tag);
+    Object.assign(e, props);
+    return e;
+  }
+
+  function setStatus(msg, isError) {
+    const s = document.getElementById('plo-status');
+    if (s) { s.textContent = msg; s.style.color = isError ? '#ff6b6b' : '#9aa4b8'; }
+  }
+
+  // Real progress (percentage + item counts), tied to actual worker
+  // messages, plus a continuously-looping cargo/passenger animation that
+  // signals "still actively working" between progress ticks. The bar and
+  // counts are the trustworthy part; the bouncing icons are flavor.
+  function renderLoadingStrip(containerId, label) {
+    const container = document.getElementById(containerId);
+    if (!container) return;
+    container.innerHTML = `
+      <div class="plo-loading-strip">
+        <div class="plo-loading-label" id="${containerId}-label">${label}</div>
+        <div class="plo-progress-track"><div class="plo-progress-fill" id="${containerId}-fill"></div></div>
+        <div class="plo-progress-text" id="${containerId}-text">Starting\u2026</div>
+        <div class="plo-conveyor">
+          <div class="plo-conveyor-icon">\u{1F4E6}</div>
+          <div class="plo-conveyor-icon">\u{1F9D1}</div>
+          <div class="plo-conveyor-icon">\u{1F4E6}</div>
+          <div class="plo-conveyor-icon">\u{1F9D1}</div>
+          <div class="plo-conveyor-icon">\u{1F4E6}</div>
+        </div>
+        <button class="plo-cancel-btn" id="${containerId}-cancel">Cancel</button>
+      </div>
+    `;
+    document.getElementById(`${containerId}-cancel`).addEventListener('click', cancelCurrentWorkerTask);
+  }
+
+  function updateLoadingProgress(containerId, label, processed, total) {
+    const fill = document.getElementById(`${containerId}-fill`);
+    const text = document.getElementById(`${containerId}-text`);
+    const labelEl = document.getElementById(`${containerId}-label`);
+    if (!fill || !text) return; // strip already replaced (done, cancelled, or a new run started)
+    if (labelEl) labelEl.textContent = label;
+    const pct = total ? Math.round((processed / total) * 100) : 0;
+    fill.style.width = pct + '%';
+    text.textContent = `${fmtNum(processed)} / ${fmtNum(total)} jobs (${pct}%)`;
+  }
+
+  function clearLoadingStrip(containerId) {
+    const container = document.getElementById(containerId);
+    if (container) container.innerHTML = '';
+  }
+
+  function buildPanel() {
+    const toggle = el('button', { id: 'plo-toggle', textContent: '\u2708\uFE0F Load Optimizer' });
+    const panel = el('div', { id: 'plo-panel' });
+    panel.innerHTML = `
+      <h3>Pilops Load Optimizer</h3>
+      <label>Aircraft</label>
+      <select id="plo-aircraft"><option value="">Loading aircraft\u2026</option></select>
+
+      <div class="plo-tabs">
+        <button class="plo-tab active" data-tab="single" id="plo-tab-btn-single">Single Load</button>
+        <button class="plo-tab" data-tab="route" id="plo-tab-btn-route">Route Planner</button>
+      </div>
+
+      <div id="plo-tab-single">
+        <label>Destination</label>
+        <select id="plo-destination"><option value="ANY">Any (most lucrative overall)</option></select>
+        <button id="plo-run">Find Best Load</button>
+        <div id="plo-summary"></div>
+      </div>
+
+      <div id="plo-tab-route" style="display:none">
+        <div class="plo-budget-row">
+          <div>
+            <label>Max hops</label>
+            <input id="plo-max-hops" type="number" value="5" min="1" max="15" />
+          </div>
+          <div>
+            <label>Max hours</label>
+            <input id="plo-max-hours" type="number" placeholder="no limit" min="0" step="0.5" />
+          </div>
+          <div>
+            <label>Max nm</label>
+            <input id="plo-max-distance" type="number" placeholder="no limit" min="0" />
+          </div>
+        </div>
+        <label>Fuel price ($/lb)</label>
+        <input id="plo-fuel-price" type="number" value="3.00" min="0" step="0.01" />
+        <button id="plo-plan-route">Plan Route (Company Routes Only)</button>
+        <div id="plo-route-summary"></div>
+        <div class="plo-note">Estimate based on live data at planning time. Cargo is shared with other pilots — jobs on later stops may be taken before you arrive. Re-run "Find Best Load" at each real stop for up-to-date picks.</div>
+      </div>
+
+      <div id="plo-status"></div>
+    `;
+    document.body.appendChild(toggle);
+    document.body.appendChild(panel);
+
+    toggle.addEventListener('click', () => {
+      const visible = panel.style.display === 'block';
+      panel.style.display = visible ? 'none' : 'block';
+      if (!visible) loadAircraft();
+    });
+
+    document.getElementById('plo-aircraft').addEventListener('change', onAircraftChange);
+    document.getElementById('plo-run').addEventListener('click', runOptimizer);
+    document.getElementById('plo-plan-route').addEventListener('click', planRoute);
+    document.getElementById('plo-tab-btn-single').addEventListener('click', () => switchTab('single'));
+    document.getElementById('plo-tab-btn-route').addEventListener('click', () => switchTab('route'));
+  }
+
+  function switchTab(tab) {
+    document.getElementById('plo-tab-single').style.display = tab === 'single' ? 'block' : 'none';
+    document.getElementById('plo-tab-route').style.display = tab === 'route' ? 'block' : 'none';
+    document.getElementById('plo-tab-btn-single').classList.toggle('active', tab === 'single');
+    document.getElementById('plo-tab-btn-route').classList.toggle('active', tab === 'route');
+  }
+
+  async function loadAircraft() {
+    const sel = document.getElementById('plo-aircraft');
+    try {
+      setStatus('Loading your aircraft\u2026');
+      const data = await Api.listAircraft();
+      const opts = [];
+      for (const a of (data.private || [])) {
+        opts.push({
+          id: a.id, companyId: '', companyName: null, currentLocation: a.currentLocation,
+          type: a.type, fuel: a.fuel,
+          label: `${a.registration} \u2014 ${a.type.name} \u2014 ${a.currentLocation} (personal)`,
+        });
+      }
+      for (const co of (data.company || [])) {
+        for (const a of (co.aircrafts || [])) {
+          opts.push({
+            id: a.id, companyId: co.id, companyName: co.name, currentLocation: a.currentLocation,
+            type: a.type, fuel: a.fuel,
+            label: `${a.registration} \u2014 ${a.type.name} \u2014 ${a.currentLocation} (${co.name})`,
+          });
+        }
+      }
+      state.aircraftOptions = opts;
+      sel.innerHTML = '<option value="">Select an aircraft\u2026</option>' +
+        opts.map((o, i) => `<option value="${i}">${o.label}</option>`).join('');
+      setStatus(opts.length ? `Loaded ${opts.length} aircraft.` : 'No aircraft found.');
+    } catch (e) {
+      setStatus(e.message, true);
+    }
+  }
+
+  async function onAircraftChange() {
+    const idx = document.getElementById('plo-aircraft').value;
+    const destSel = document.getElementById('plo-destination');
+    document.getElementById('plo-summary').innerHTML = '';
+    document.getElementById('plo-route-summary').innerHTML = '';
+    state.flight = null;
+    state.existingGoodIds = [];
+    state.routeItinerary = null;
+    if (idx === '') return;
+    const aircraft = state.aircraftOptions[idx];
+    try {
+      setStatus('Checking for an existing flight on this aircraft\u2026');
+      let flight = await Api.currentFlight();
+      if (!flight || !flight.id || flight.aircraftId !== aircraft.id) {
+        setStatus('Creating a new flight for this aircraft\u2026');
+        flight = await Api.createFlight(aircraft.id, aircraft.companyId);
+      }
+      state.flight = flight;
+      state.existingGoodIds = (flight.goods || []).map((g) => g.id);
+      const usedWeight = (flight.goods || []).reduce((s, g) => s + g.weight, 0);
+      const usedSeats = (flight.goods || [])
+        .filter((g) => g.type === 'PASSENGER')
+        .reduce((s, g) => s + g.quantity, 0);
+      const weightRoom = Math.max(0, aircraft.type.cargo - aircraft.fuel - usedWeight);
+      setStatus(
+        `Flight ready at ${flight.from}. ` +
+        `Weight room: ${fmtNum(weightRoom)} / ${fmtNum(aircraft.type.cargo)} lbs ` +
+        `(after ${fmtNum(aircraft.fuel)} lbs onboard fuel). ` +
+        `Seats free: ${aircraft.type.pax - usedSeats} / ${aircraft.type.pax}.`
+      );
+
+      setStatus(document.getElementById('plo-status').textContent + '\nLoading destinations\u2026');
+      let destinations = [];
+      try {
+        const filter = await Api.goodsFilter(flight.from, flight.id);
+        destinations = filter.destinations || [];
+      } catch (e) { /* filter endpoint can come back empty on brand-new flights; that's fine */ }
+      destSel.innerHTML = '<option value="ANY">Any (most lucrative overall)</option>' +
+        destinations.map((d) => `<option value="${d}">${d}</option>`).join('');
+    } catch (e) {
+      setStatus(e.message, true);
+    }
+  }
+
+  async function runOptimizer() {
+    const idx = document.getElementById('plo-aircraft').value;
+    if (idx === '' || !state.flight) { setStatus('Pick an aircraft first.', true); return; }
+    const aircraft = state.aircraftOptions[idx];
+    const destination = document.getElementById('plo-destination').value;
+    try {
+      setStatus(`Fetching jobs at ${state.flight.from}${destination !== 'ANY' ? ' \u2192 ' + destination : ' (all destinations)'}\u2026`);
+      const allItems = await fetchAllGoods(state.flight.from, state.flight.id, destination);
+      // Pilops' availability listing still includes items you've already
+      // staged on this flight (they don't disappear until actually flown) —
+      // exclude them here so the optimizer never reconsiders an item whose
+      // weight/seats are already accounted for via the capacity subtraction
+      // below, which would otherwise waste budget on a "new" pick that's
+      // really the same physical item you already have.
+      const existingIds = new Set((state.flight.goods || []).map((g) => g.id));
+      const items = allItems.filter((it) => !existingIds.has(it.id));
+
+      const usedWeight = (state.flight.goods || []).reduce((s, g) => s + g.weight, 0);
+      const usedSeats = (state.flight.goods || [])
+        .filter((g) => g.type === 'PASSENGER')
+        .reduce((s, g) => s + g.quantity, 0);
+      const maxWeight = Math.max(0, aircraft.type.cargo - aircraft.fuel - usedWeight);
+      const maxSeats = Math.max(0, aircraft.type.pax - usedSeats);
+
+      setStatus(`Optimizing ${items.length} available jobs against ${fmtNum(maxWeight)} lbs / ${maxSeats} seats\u2026 ${estimateRuntimeLabel(maxSeats)}`);
+      renderLoadingStrip('plo-summary', 'Optimizing load\u2026');
+      const result = await optimizeLoad(items, maxWeight, maxSeats,
+        (processed, total) => updateLoadingProgress('plo-summary', 'Optimizing load\u2026', processed, total));
+      state.lastResult = result;
+      state.lastItemsById = new Map(items.map((it) => [it.id, it]));
+      renderSummary(result, items);
+      setStatus(`Done. Found ${result.ids.length} job(s) worth ${fmtMoney(result.value)}.`);
+    } catch (e) {
+      clearLoadingStrip('plo-summary');
+      setStatus(e.message === '__CANCELLED__' ? 'Cancelled.' : e.message, true);
+    }
+  }
+
+  function renderSummary(result, items) {
+    const byId = new Map(items.map((it) => [it.id, it]));
+    const chosen = result.ids.map((id) => byId.get(id)).filter(Boolean);
+    const rows = chosen.map((g) => `
+      <tr>
+        <td>${g.type === 'PASSENGER' ? g.quantity + ' pax' : 'Cargo'}</td>
+        <td>${g.destination}</td>
+        <td>${fmtNum(g.weight)} lbs</td>
+        <td>${fmtMoney(g.price)}</td>
+      </tr>
+    `).join('');
+    const container = document.getElementById('plo-summary');
+    container.innerHTML = `
+      <table>
+        <thead><tr><th>Load</th><th>To</th><th>Weight</th><th>Payout</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="4">No jobs fit the remaining capacity.</td></tr>'}</tbody>
+      </table>
+      <div class="plo-total">Total: ${fmtMoney(result.value)} \u2014 ${fmtNum(result.weight)} lbs</div>
+      <button id="plo-apply" ${chosen.length ? '' : 'disabled'}>Apply This Load</button>
+    `;
+    document.getElementById('plo-apply')?.addEventListener('click', applyLoad);
+  }
+
+  async function applyLoad() {
+    if (!state.lastResult || !state.flight) return;
+    try {
+      setStatus('Committing selection to your flight\u2026');
+      const newlyChosen = state.lastResult.ids
+        .map((id) => state.lastItemsById.get(id))
+        .filter(Boolean);
+      const allIds = Array.from(new Set(state.existingGoodIds.concat(state.lastResult.ids)));
+      await Api.syncGoods(state.flight.id, allIds);
+      const existingSet = new Set(state.existingGoodIds);
+      const merged = (state.flight.goods || []).slice();
+      for (const g of newlyChosen) if (!existingSet.has(g.id)) merged.push(g);
+      state.flight.goods = merged;
+      state.existingGoodIds = allIds;
+      state.lastResult = null;
+      setStatus(`Applied! ${newlyChosen.length} job(s) staged on flight ${state.flight.from}. Finish fuel/confirm in the Pilops app, or start the flight in MSFS.`);
+      document.getElementById('plo-summary').innerHTML = '';
+    } catch (e) {
+      setStatus(e.message, true);
+    }
+  }
+
+  /* ---- Route Planner ---- */
+
+  async function planRoute() {
+    const idx = document.getElementById('plo-aircraft').value;
+    if (idx === '' || !state.flight) { setStatus('Pick an aircraft first.', true); return; }
+    const aircraft = state.aircraftOptions[idx];
+    if (!aircraft.companyId) {
+      setStatus('Route Planner needs a company aircraft — the route network only exists for a company you fly for.', true);
+      return;
+    }
+    const maxHops = parseInt(document.getElementById('plo-max-hops').value, 10) || null;
+    const maxHoursRaw = document.getElementById('plo-max-hours').value;
+    const maxDistRaw = document.getElementById('plo-max-distance').value;
+    const budget = {
+      maxHops,
+      maxHours: maxHoursRaw ? parseFloat(maxHoursRaw) : null,
+      maxDistance: maxDistRaw ? parseFloat(maxDistRaw) : null,
+    };
+    const fuelPricePerLb = parseFloat(document.getElementById('plo-fuel-price').value) || 0;
+
+    try {
+      if (!state.burnModels) {
+        setStatus('Fitting fuel/time model from your flight history (first time only)\u2026');
+        state.burnModels = await fitBurnModels();
+      }
+      const burnInfo = getBurnModel(state.burnModels, aircraft.type);
+      if (!burnInfo) {
+        setStatus(`No flight history for "${aircraft.type.name}" or its category yet — fly a couple of routes with a similar aircraft first so fuel/time can be estimated.`, true);
+        return;
+      }
+
+      if (!state.routeGraphs[aircraft.companyId]) {
+        setStatus(`Building ${aircraft.companyName}'s route graph\u2026`);
+        state.routeGraphs[aircraft.companyId] = await buildRouteGraph(aircraft.companyId, state.flight.id);
+      }
+      const graph = state.routeGraphs[aircraft.companyId];
+      await clearFrontierTables();
+
+      setStatus(`Searching routes from ${state.flight.from} (up to ${maxHops || '\u221e'} hops)\u2026 using ${burnInfo.source} burn model. ${estimateRuntimeLabel(aircraft.type.pax)}`);
+      renderLoadingStrip('plo-route-summary', 'Building route graph\u2026');
+      const frontierCache = {};
+      const goodsById = {};
+      const t0 = performance.now();
+      const { best, nodesExplored } = await searchBestRoute({
+        graph, startAirport: state.flight.from, budget, aircraft,
+        burnModel: burnInfo.model, sampleFlightId: state.flight.id, fuelPricePerLb,
+        frontierCache, goodsById, existingGoods: state.flight.goods,
+        onProgress: (icao, processed, total) => updateLoadingProgress('plo-route-summary', `Optimizing load at ${icao}\u2026`, processed, total),
+      });
+      const t1 = performance.now();
+
+      if (best.path.length === 0 && best.profit <= 0) {
+        setStatus(`No profitable route found from ${state.flight.from} within that budget.`);
+        document.getElementById('plo-route-summary').innerHTML = '';
+        return;
+      }
+
+      const itinerary = await buildItinerary({
+        path: best.path, startAirport: state.flight.from, aircraft,
+        burnModel: burnInfo.model, fuelPricePerLb, frontierCache, goodsById, existingGoods: state.flight.goods,
+      });
+      state.routeItinerary = itinerary;
+      renderRouteSummary(itinerary, best.path.length);
+      setStatus(`Done in ${(t1 - t0).toFixed(0)}ms (${nodesExplored} paths explored). Best: ${best.path.length} hop(s), ${fmtMoney(itinerary.totalProfit)} net.`);
+    } catch (e) {
+      clearLoadingStrip('plo-route-summary');
+      setStatus(e.message === '__CANCELLED__' ? 'Cancelled.' : e.message, true);
+    }
+  }
+
+  function renderRouteSummary(itinerary, hopCount) {
+    const container = document.getElementById('plo-route-summary');
+    const stopsHtml = itinerary.stops.map((stop, i) => {
+      const deliveredHtml = stop.delivered.length
+        ? `<div class="plo-stop-line">Delivered: ${stop.delivered.length} job(s), ${fmtMoney(stop.deliveredProfit)}</div>`
+        : '';
+      const pickedHtml = stop.pickedUp.length
+        ? `<div class="plo-stop-line">Picked up: ${stop.pickedUp.length} job(s) worth ${fmtMoney(stop.pickedValue)}</div>`
+        : '<div class="plo-stop-line">Picked up: nothing fit</div>';
+      const departHtml = stop.departEdge
+        ? `<div class="plo-stop-line">\u2192 Fly ${stop.departEdge.distance} nm to ${stop.departEdge.to}` +
+          (stop.departFuelBought > 0.5 ? `, buy ${fmtNum(Math.round(stop.departFuelBought))} lbs fuel (${fmtMoney(stop.departFuelCost)})` : '') +
+          `, ~${stop.departHours.toFixed(1)}h</div>`
+        : '<div class="plo-stop-line">End of route</div>';
+      return `
+        <div class="plo-stop">
+          <div class="plo-stop-header">Stop ${i + 1}: ${stop.airport}</div>
+          ${deliveredHtml}
+          ${pickedHtml}
+          ${departHtml}
+        </div>
+      `;
+    }).join('');
+    container.innerHTML = `
+      ${stopsHtml}
+      <div class="plo-total">Total: ${fmtMoney(itinerary.totalProfit)} net over ${hopCount} hop(s)</div>
+      <button id="plo-apply-first-leg">Apply Starting Load</button>
+    `;
+    document.getElementById('plo-apply-first-leg')?.addEventListener('click', applyFirstLeg);
+  }
+
+  async function applyFirstLeg() {
+    if (!state.routeItinerary || !state.flight) return;
+    const firstStop = state.routeItinerary.stops[0];
+    if (!firstStop || firstStop.pickedUp.length === 0) {
+      setStatus('Nothing to apply — no jobs were picked up at the starting airport.', true);
+      return;
+    }
+    try {
+      setStatus('Committing starting load to your flight\u2026');
+      const pickedIds = firstStop.pickedUp.map((g) => g.id);
+      const allIds = Array.from(new Set(state.existingGoodIds.concat(pickedIds)));
+      await Api.syncGoods(state.flight.id, allIds);
+      const existingSet = new Set(state.existingGoodIds);
+      const merged = (state.flight.goods || []).slice();
+      for (const g of firstStop.pickedUp) if (!existingSet.has(g.id)) merged.push(g);
+      state.flight.goods = merged;
+      state.existingGoodIds = allIds;
+      setStatus(`Applied starting load: ${firstStop.pickedUp.length} job(s) staged at ${state.flight.from}. Fly this leg in MSFS, then re-run Find Best Load (or Plan Route again) once you land.`);
+    } catch (e) {
+      setStatus(e.message, true);
+    }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', buildPanel);
+  } else {
+    buildPanel();
+  }
+})();
