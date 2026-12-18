@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
 """Builds the PRO Flight Planner Chrome extension (Manifest V3).
-Usage: python3 build.py            -> ext/ (load unpacked) and pro-flight-planner-<version>.zip
+Usage: python3 build.py            -> ext/ (load unpacked) and pro-flight-planner-beta-<version>.zip
+       python3 build.py --release  -> store build: name "PRO Flight Planner", no BETA badge, pro-flight-planner-<version>.zip
 All sources live in src/ and vendor/; this script only assembles them."""
-import json, os, shutil, subprocess, zipfile
+import json, os, shutil, subprocess, sys, zipfile
 from PIL import Image, ImageDraw, ImageFont
 HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = '0.4.0'          # numeric part Chrome needs
-VERSION_NAME = '0.4.0-beta.1'  # shown on chrome://extensions. Beta until the full release is approved.
+RELEASE = '--release' in sys.argv
+if RELEASE:
+    VERSION = '1.0.0'          # numeric part Chrome needs
+    VERSION_NAME = '1.0.0'     # shown on chrome://extensions
+else:
+    VERSION = '0.4.0'
+    VERSION_NAME = '0.4.0-beta.1'  # beta until the full release is approved
+TAG = '<span class="plo-beta-tag">BETA</span>'
+# beta: visible "BETA 0.4.0 b1" badge. release: no visible badge; a hidden tag keeps the build number for the problem log
+TAG_NEW = ('<span class="plo-beta-tag" style="display:none">v' + VERSION_NAME + '</span>') if RELEASE else ('<span class="plo-beta-tag">BETA ' + VERSION_NAME.replace('-beta.', ' b') + '</span>')
 OUT = os.path.join(HERE, 'ext')
 shutil.rmtree(OUT, ignore_errors=True)
 for d in ('src', 'lib', 'icons'): os.makedirs(os.path.join(OUT, d))
@@ -17,12 +26,12 @@ body = open(os.path.join(HERE, 'src', 'planner.js'), encoding='utf-8').read()
 # show the build number in the panel header so testers can quote it
 _pp = os.path.join(OUT, 'src', 'planner.js')
 _t = open(_pp, encoding='utf-8').read()
-assert '<span class="plo-beta-tag">BETA</span>' in _t
-open(_pp, 'w', encoding='utf-8').write(_t.replace('<span class="plo-beta-tag">BETA</span>', '<span class="plo-beta-tag">BETA ' + VERSION_NAME.replace('-beta.', ' b') + '</span>'))
+assert TAG in _t
+open(_pp, 'w', encoding='utf-8').write(_t.replace(TAG, TAG_NEW))
 _sp = os.path.join(OUT, 'src', 'sidepanel.html')
 _h = open(_sp, encoding='utf-8').read()
-assert '<span class="plo-beta-tag">BETA</span>' in _h
-open(_sp, 'w', encoding='utf-8').write(_h.replace('<span class="plo-beta-tag">BETA</span>', '<span class="plo-beta-tag">BETA ' + VERSION_NAME.replace('-beta.', ' b') + '</span>'))
+assert TAG in _h
+open(_sp, 'w', encoding='utf-8').write(_h.replace(TAG, TAG_NEW))
 
 # The solver runs in a Web Worker. In pilops.com it starts from a blob made from WORKER_SOURCE; extension pages cannot
 # start blob workers, so the very same code also ships as a file. Evaluate the template literal exactly as the page would.
@@ -53,14 +62,14 @@ for n in (16, 32, 48, 128):
 
 man = {
   'manifest_version': 3,
-  'name': 'PRO Flight Planner Beta',
-  'short_name': 'PRO FP Beta',
+  'name': 'PRO Flight Planner' if RELEASE else 'PRO Flight Planner Beta',
+  'short_name': 'PRO FP' if RELEASE else 'PRO FP Beta',
   'version_name': VERSION_NAME,
   'version': VERSION,
   'description': 'Load optimizer and route planner for Pilops: best cargo and passenger loads, multi-stop routes and maps.',
   'minimum_chrome_version': '116',
   'icons': {str(n): f'icons/icon{n}.png' for n in (16, 32, 48, 128)},
-  'action': {'default_title': 'PRO Flight Planner Beta', 'default_icon': {str(n): f'icons/icon{n}.png' for n in (16, 32)}},
+  'action': {'default_title': 'PRO Flight Planner' if RELEASE else 'PRO Flight Planner Beta', 'default_icon': {str(n): f'icons/icon{n}.png' for n in (16, 32)}},
   'background': {'service_worker': 'src/background.js'},
   'permissions': ['sidePanel', 'storage'],
   'side_panel': {'default_path': 'src/sidepanel.html'},
@@ -73,7 +82,7 @@ man = {
 }
 json.dump(man, open(os.path.join(OUT, 'manifest.json'), 'w'), indent=2)
 
-zp = os.path.join(HERE, f'pro-flight-planner-beta-{VERSION_NAME}.zip')
+zp = os.path.join(HERE, f'pro-flight-planner-{VERSION_NAME}.zip' if RELEASE else f'pro-flight-planner-beta-{VERSION_NAME}.zip')
 if os.path.exists(zp): os.remove(zp)
 with zipfile.ZipFile(zp, 'w', zipfile.ZIP_DEFLATED) as z:
     for root, _, files in os.walk(OUT):
