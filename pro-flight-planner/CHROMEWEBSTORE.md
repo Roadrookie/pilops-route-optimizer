@@ -69,10 +69,10 @@ The extension talks to one fixed server, https://profp.roadrookie.com, only thro
 - Personally identifiable information: the airline server keeps the pilot's Pilops name and user id on override reports for 30 days, and the Pilops id and name of managers. Check this against `PRIVACY.md` before you answer the dashboard question.
 - Certify: no sale of data, no use or transfer for unrelated purposes, no use for creditworthiness or lending.
 
-## Test instructions (Test instructions tab)
-Reviewers cannot sign in to Pilops, which is a separate game website. Use this text, and add a test account if Pilops gives you one:
+## Test instructions (Test instructions tab, max 500 characters)
+Reviewers cannot sign in to Pilops, which is a separate game website. Use this text (it is under the 500-character limit), and add a test account if Pilops gives you one:
 
-"PRO Flight Planner works only on pilops.com after you sign in to a Pilops account. We cannot give a Pilops login. If you have no Pilops account, please review the screenshots, which show every main screen. The extension adds a panel to pilops.com and a side panel. On first launch it shows a privacy notice with one button, I Understand, Continue. The extension calls only apiv2.pilops.com, raw.githubusercontent.com (airport list) and https://profp.roadrookie.com (airline rules). The source code is public: https://github.com/roadrookie/pilops-route-optimizer"
+"PRO Flight Planner works only on pilops.com after you sign in to a Pilops account. We cannot share a login, so please use the screenshots. It adds a panel to pilops.com and a Chrome side panel. On first launch a privacy notice shows one button: I Understand, Continue. It calls only apiv2.pilops.com, raw.githubusercontent.com (airport list) and profp.roadrookie.com (airline rules). Source: github.com/roadrookie/pilops-route-optimizer"
 
 ## Store assets
 - Icon 128x128: `src/icons/icon128.png` (inside the zip).
