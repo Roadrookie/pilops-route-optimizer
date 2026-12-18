@@ -51,6 +51,9 @@ for f in ('LICENSE',):
     if os.path.exists(os.path.join(HERE, f)): shutil.copy(os.path.join(HERE, f), os.path.join(OUT, f))
 
 for n in (16, 32, 48, 128):
+    _art = os.path.join(HERE, 'src', 'icons', f'icon{n}.png')
+    if os.path.exists(_art):  # real artwork wins over the generated placeholder below
+        shutil.copy(_art, os.path.join(OUT, 'icons', f'icon{n}.png')); continue
     im = Image.new('RGBA', (n, n), (0, 0, 0, 0)); d = ImageDraw.Draw(im)
     d.rounded_rectangle([0, 0, n - 1, n - 1], radius=max(2, n // 6), fill='#13223B', outline='#D6B978', width=max(1, n // 24))
     try: font = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf', int(n * (0.62 if n < 32 else 0.36)))
