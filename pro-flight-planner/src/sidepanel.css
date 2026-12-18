@@ -1,0 +1,24 @@
+html, body { height: 100%; margin: 0; background: #14181f; color: #e6e9ef; font: 13px/1.4 system-ui, sans-serif; }
+body { display: flex; flex-direction: column; }
+#pro-bar { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-bottom: 1px solid #2a3040; }
+#pro-title { font-weight: 700; font-size: 15px; color: #fff; display: flex; flex-wrap: wrap; align-items: center; column-gap: 8px; row-gap: 2px; white-space: nowrap; }
+#pro-title .plo-beta-tag { font-size: 10px; font-weight: 700; letter-spacing: .6px; padding: 1px 6px; border-radius: 999px; background: #f5c542; color: #14181f; white-space: nowrap; }
+#pro-to-floating { min-height: 32px; padding: 6px 10px; border-radius: 8px; border: 1px solid #2a3040; background: #1c2230; color: #e6e9ef; font: inherit; cursor: pointer;
+  transition: transform 140ms cubic-bezier(.23, 1, .32, 1), border-color 140ms cubic-bezier(.23, 1, .32, 1); }
+#pro-to-floating:active { transform: scale(.97); }
+@media (hover: hover) and (pointer: fine) { #pro-to-floating:hover { border-color: #3a4560; } }
+#pro-to-floating:focus-visible { outline: 2px solid #6fb4ff; outline-offset: 2px; }
+#pro-banner { flex: none; margin: 10px 12px 0; padding: 10px 12px; border: 1px solid #f5c542; border-left-width: 3px; border-radius: 10px; background: #1c2230; color: #e6e9ef; }
+#pro-banner[hidden] { display: none; }
+/* The panel fills the side panel: pinned card on top, content scrolls, bottom bar stays in view. */
+#plo-toggle, #plo-to-sidepanel { display: none !important; }
+#plo-panel {
+  display: block !important; position: static !important; width: auto !important; max-height: none !important; flex: 1 1 auto; min-height: 0;
+  border: none !important; border-radius: 0 !important; box-shadow: none !important; padding: 0 !important; overflow: hidden !important;
+}
+#plo-panel #plo-shell { max-height: none; height: 100%; }
+#plo-panel #plo-bar { border-radius: 0; }
+#plo-panel-header { display: none !important; }
+#plo-panel #plo-head { justify-content: flex-end; }
+
+#plo-resize, #plo-resize-l { display: none !important; }

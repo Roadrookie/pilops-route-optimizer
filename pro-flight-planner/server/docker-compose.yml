@@ -1,0 +1,12 @@
+services:
+  profp:
+    build: { context: .., dockerfile: server/Dockerfile }
+    restart: unless-stopped
+    ports: ["8080:8080"]      # point Pangolin at this port
+    volumes: ["profp-data:/data"]  # SQLite file + JWT secret (Docker named volume, owned by the app user)
+    environment:
+      RETENTION_DAYS: "30"
+      LOG_IP: "1"   # logs client IP per request (no tokens). Set to "0" when done checking.
+
+volumes:
+  profp-data:

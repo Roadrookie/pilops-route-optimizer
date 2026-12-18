@@ -1,0 +1,11 @@
+# build output and local data: never commit
+ext/
+*.zip
+server/data/
+*.db
+*.db-*
+jwt.secret
+.env
+.env.*
+node_modules/
+__pycache__/
