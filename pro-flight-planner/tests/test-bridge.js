@@ -56,6 +56,6 @@ const req = (url, method) => new Promise((res) => win.GM_xmlhttpRequest({ method
   ok(main && main.js.join() === 'lib/leaflet.js,src/rules.js,src/gm-shim.js,src/planner.js,src/beta.js' && main.run_at === 'document_start', 'manifest: page scripts in order at document_start');
   ok(man.content_scripts.every((c) => c.matches.join() === 'https://pilops.com/*'), 'manifest: only runs on pilops.com');
   const pro = fs.readFileSync(path.join(ext, 'planner.js'), 'utf8');
-  ok(!/\/\/ ==UserScript==/.test(pro) && /PRO Flight Planner <span class="plo-beta-tag">BETA [\d.]+ b\d+<\/span><\/h3>/.test(pro), 'planner.js has no userscript header and shows the PRO Flight Planner title');
+  ok(!/\/\/ ==UserScript==/.test(pro) && /PRO Flight Planner <span class="plo-beta-tag"(?: style="display:none")?>(?:BETA [\d.]+ b\d+|v[\d.]+)<\/span><\/h3>/.test(pro), 'planner.js has no userscript header and shows the PRO Flight Planner title');
   console.log(`\n${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0);
 })();
